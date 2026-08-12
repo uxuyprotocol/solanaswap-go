@@ -23,6 +23,35 @@ const (
 	PROTOCOL_PUMPFUN = "pumpfun"
 )
 
+// routerPrograms 包含所有只需要委托 inner-instruction 解析的 router 程序。
+// 新增此类 router 时只需把 Program ID 加进这个 slice，无需修改 ParseTransaction 的 switch。
+var routerPrograms = []solana.PublicKey{
+	BANANA_GUN_PROGRAM_ID,
+	MINTECH_PROGRAM_ID,
+	BLOOM_PROGRAM_ID,
+	NOVA_PROGRAM_ID,
+	MAESTRO_PROGRAM_ID,
+	JUPITER_DCA_PROGRAM_ID,
+	THREE_Q_ROUTER_PROGRAM_ID,
+	BITGET_SWAP_PROGRAM_ID,
+	BITGET_DEX_AGGREGATOR_PROGRAM_ID,
+	BINANCE_WALLET_PROGRAM_ID,
+	AXIOM_TRADE_PROGRAM_ID,
+	OKX_LABS_2_PROGRAM_ID,
+	ARBITRAGE_BOT_3S1R_PROGRAM_ID,
+	ARBITRAGE_BOT_B7QNN_PROGRAM_ID,
+	solana.MustPublicKeyFromBase58("AP51WLiiqTdbZfgyRMs35PsZpdmLuPDdHYmrB23pEtMU"),
+}
+
+func isRouterProgram(progID solana.PublicKey) bool {
+	for _, r := range routerPrograms {
+		if progID.Equals(r) {
+			return true
+		}
+	}
+	return false
+}
+
 type TokenTransfer struct {
 	mint     string
 	amount   uint64
@@ -41,7 +70,7 @@ type Parser struct {
 }
 
 var (
-	swapDiscriminator = map[string]bool{
+		swapDiscriminator = map[string]bool{
 		calculateDiscriminator("global:swap"):                   true,
 		calculateDiscriminator("global:swap_exact_out"):         true,
 		calculateDiscriminator("global:swap_exact_in"):          true,
@@ -55,6 +84,8 @@ var (
 		calculateDiscriminator("global:redeem_v0"):              true,
 		calculateDiscriminator("global:sell"):                   true, // pumpfun AMM
 		calculateDiscriminator("global:buy"):                    true, // pumpfun AMM
+		calculateDiscriminator("global:swap2"):                  true, // meteora dlmm
+		calculateDiscriminator("global:route_v2"):               true, // raydium cl (via jupiter)
 	}
 
 	removeDiscriminator = map[string]bool{
@@ -137,21 +168,28 @@ func (p *Parser) ParseTransaction() ([]SwapData, error) {
 		switch {
 		case progID.Equals(JUPITER_PROGRAM_ID) || progID.Equals(DFLOW_AGGREGATOR_V4):
 			skip = true
-			parsedSwaps = append(parsedSwaps, p.processJupiterSwaps(i)...)
+			jupiterSwaps := p.processJupiterSwaps(i)
+			if len(jupiterSwaps) > 0 {
+				parsedSwaps = append(parsedSwaps, jupiterSwaps...)
+			} else {
+				// Fallback: RouteV2 or other newer Jupiter instructions may not emit
+				// JupiterRouteEvent. In that case scan inner instructions like a
+				// normal router.
+				parsedSwaps = append(parsedSwaps, p.processRouterSwaps(i)...)
+			}
 		case progID.Equals(MOONSHOT_PROGRAM_ID):
 			skip = true
 			parsedSwaps = append(parsedSwaps, p.processMoonshotSwaps()...)
-		case progID.Equals(BANANA_GUN_PROGRAM_ID) ||
-			progID.Equals(MINTECH_PROGRAM_ID) ||
-			progID.Equals(BLOOM_PROGRAM_ID) ||
-			progID.Equals(NOVA_PROGRAM_ID) ||
-			progID.Equals(MAESTRO_PROGRAM_ID):
+		case isRouterProgram(progID):
 			if innerSwaps := p.processRouterSwaps(i); len(innerSwaps) > 0 {
 				parsedSwaps = append(parsedSwaps, innerSwaps...)
 			}
 		case progID.Equals(OKX_DEX_ROUTER_PROGRAM_ID):
 			skip = true
 			parsedSwaps = append(parsedSwaps, p.processOKXSwaps(i)...)
+		case progID.Equals(RAYDIUM_AMM_ROUTER_PROGRAM_ID):
+			skip = true
+			parsedSwaps = append(parsedSwaps, p.processRaydSwaps(RAYDIUM_AMM_ROUTER_PROGRAM_ID, i, 0, &outerInstruction, true)...)
 		}
 	}
 	if skip {
@@ -163,17 +201,28 @@ func (p *Parser) ParseTransaction() ([]SwapData, error) {
 		switch {
 		case progID.Equals(RAYDIUM_V4_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CPMM_PROGRAM_ID) ||
-			progID.Equals(RAYDIUM_AMM_PROGRAM_ID) ||
+			// progID.Equals(RAYDIUM_AMM_ROUTER_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID) ||
-			progID.Equals(RAYDIUM_LAUNCHLAB_PROGRAM_ID) ||
-			progID.Equals(solana.MustPublicKeyFromBase58("AP51WLiiqTdbZfgyRMs35PsZpdmLuPDdHYmrB23pEtMU")):
-			parsedSwaps = append(parsedSwaps, p.processRaydSwaps(progID, i, &outerInstruction, false)...)
+			progID.Equals(RAYDIUM_LAUNCHLAB_PROGRAM_ID):
+			parsedSwaps = append(parsedSwaps, p.processRaydSwaps(progID, i, 0, &outerInstruction, false)...)
 		case progID.Equals(ORCA_PROGRAM_ID):
 			parsedSwaps = append(parsedSwaps, p.processOrcaSwaps(i)...)
-		case progID.Equals(METEORA_PROGRAM_ID) || progID.Equals(METEORA_POOLS_PROGRAM_ID) || progID.Equals(METEORA_DLMM_PROGRAM_ID):
-			parsedSwaps = append(parsedSwaps, p.processMeteoraSwaps(progID, i)...)
+		case progID.Equals(METEORA_PROGRAM_ID) || progID.Equals(METEORA_POOLS_PROGRAM_ID) || progID.Equals(METEORA_DLMM_PROGRAM_ID) ||
+			progID.Equals(Meteora_Dynamic_Bonding_Curve_Program) ||
+			progID.Equals(METEORA_DAMM_V2):
+			meteoraSwaps := p.processMeteoraSwaps(progID, i, 0, false)
+			if len(meteoraSwaps) > 0 {
+				parsedSwaps = append(parsedSwaps, meteoraSwaps...)
+			} else {
+				// Fallback: some Meteora programs act as routers (e.g. King7ki... DLMM router)
+				parsedSwaps = append(parsedSwaps, p.processRouterSwaps(i)...)
+			}
 		case progID.Equals(PUMPFUN_AMM_PROGRAM_ID):
 			parsedSwaps = append(parsedSwaps, p.processPumpfunAMMSwaps(i, false)...)
+		case progID.Equals(ZEROFI):
+			parsedSwaps = append(parsedSwaps, p.processZerofiSwaps(i, false)...)
+		case progID.Equals(HUMIDIDI_PROGRAM_ID):
+			parsedSwaps = append(parsedSwaps, p.processHumidifiSwaps(i, 0, &outerInstruction)...)
 		case progID.Equals(PUMP_FUN_PROGRAM_ID) ||
 			progID.Equals(solana.MustPublicKeyFromBase58("BSfD6SHZigAfDWSjzD5Q41jw8LmKwtmjskPH9XW1mrRW")):
 			parsedSwaps = append(parsedSwaps, p.processPumpfunSwaps(i)...)
@@ -219,6 +268,7 @@ func (p *Parser) ProcessSwapData(swapDatas []SwapData) (*SwapInfo, *TxInfo, erro
 
 	jupiterSwaps := make([]SwapData, 0)
 	pumpfunSwaps := make([]SwapData, 0)
+	moonshotSwaps := make([]SwapData, 0)
 	otherSwaps := make([]SwapData, 0)
 
 	for _, swapData := range swapDatas {
@@ -227,6 +277,8 @@ func (p *Parser) ProcessSwapData(swapDatas []SwapData) (*SwapInfo, *TxInfo, erro
 			jupiterSwaps = append(jupiterSwaps, swapData)
 		case PUMP_FUN:
 			pumpfunSwaps = append(pumpfunSwaps, swapData)
+		case MOONSHOT:
+			moonshotSwaps = append(moonshotSwaps, swapData)
 		default:
 			otherSwaps = append(otherSwaps, swapData)
 		}
@@ -275,7 +327,92 @@ func (p *Parser) ProcessSwapData(swapDatas []SwapData) (*SwapInfo, *TxInfo, erro
 		}
 	}
 
+	if len(moonshotSwaps) > 0 {
+		if data, ok := moonshotSwaps[0].Data.(*MoonshotTradeInstructionWithMint); ok {
+			if data.TradeType == TradeTypeBuy {
+				swapInfo.TokenInMint = NATIVE_SOL_MINT_PROGRAM_ID
+				swapInfo.TokenInAmount = data.CollateralAmount
+				swapInfo.TokenInDecimals = 9
+				swapInfo.TokenOutMint = data.Mint
+				swapInfo.TokenOutAmount = data.TokenAmount
+				swapInfo.TokenOutDecimals = p.splDecimalsMap[data.Mint.String()]
+			} else {
+				swapInfo.TokenInMint = data.Mint
+				swapInfo.TokenInAmount = data.TokenAmount
+				swapInfo.TokenInDecimals = p.splDecimalsMap[data.Mint.String()]
+				swapInfo.TokenOutMint = NATIVE_SOL_MINT_PROGRAM_ID
+				swapInfo.TokenOutAmount = data.CollateralAmount
+				swapInfo.TokenOutDecimals = 9
+			}
+			swapInfo.AMMs = append(swapInfo.AMMs, string(moonshotSwaps[0].Type))
+			swapInfo.Timestamp = time.Now()
+			return swapInfo, tx, nil
+		}
+	}
+
 	if len(otherSwaps) > 0 {
+		// Handle tx-based swaps (Data nil but Tx present) — e.g. PumpFun AMM, ZeroFi
+		var firstTxBasedIdx int = -1
+		for i, sd := range otherSwaps {
+			if sd.Tx != nil && sd.Data == nil {
+				if firstTxBasedIdx == -1 {
+					firstTxBasedIdx = i
+				}
+			}
+		}
+		if firstTxBasedIdx != -1 {
+			// Collect all tx-based swaps in ORIGINAL order (from swapDatas)
+			var txSwaps []SwapData
+			for _, sd := range swapDatas {
+				if sd.Tx != nil && sd.Data == nil {
+					txSwaps = append(txSwaps, sd)
+				}
+			}
+			if len(txSwaps) > 0 {
+				// Build input/output mint sets
+				inputMints := make(map[string]bool)
+				outputMints := make(map[string]bool)
+				for _, sd := range txSwaps {
+					inputMints[sd.Tx.InputMint.String()] = true
+					outputMints[sd.Tx.OutputMint.String()] = true
+				}
+				var startSwap, endSwap *SwapData
+				for i := range txSwaps {
+					sd := &txSwaps[i]
+					// Start: input mint is not anyone's output
+					if !outputMints[sd.Tx.InputMint.String()] {
+						startSwap = sd
+					}
+					// End: output mint is not anyone's input
+					if !inputMints[sd.Tx.OutputMint.String()] {
+						endSwap = sd
+					}
+				}
+				if startSwap == nil {
+					startSwap = &txSwaps[0]
+				}
+				if endSwap == nil {
+					endSwap = &txSwaps[len(txSwaps)-1]
+				}
+				swapInfo.TokenInMint = startSwap.Tx.InputMint
+				swapInfo.TokenInAmount = startSwap.Tx.InputAmount
+				swapInfo.TokenInDecimals = startSwap.Tx.InputMintDecimals
+				swapInfo.TokenOutMint = endSwap.Tx.OutputMint
+				swapInfo.TokenOutAmount = endSwap.Tx.OutputAmount
+				swapInfo.TokenOutDecimals = endSwap.Tx.OutputMintDecimals
+			}
+
+			seenAMMs := make(map[string]bool)
+			for _, sd := range otherSwaps {
+				if !seenAMMs[string(sd.Type)] {
+					swapInfo.AMMs = append(swapInfo.AMMs, string(sd.Type))
+					seenAMMs[string(sd.Type)] = true
+				}
+			}
+			swapInfo.Timestamp = time.Now()
+			return swapInfo, tx, nil
+		}
+
 		var uniqueTokens []TokenTransfer
 		seenTokens := make(map[string]bool)
 
@@ -369,16 +506,16 @@ func (p *Parser) processRouterSwaps(instructionIndex int) []SwapData {
 
 	processedProtocols := make(map[string]bool)
 
-	for _, inner := range innerInstructions {
+	for idx, inner := range innerInstructions {
 		progID := p.allAccountKeys[inner.ProgramIDIndex]
 
 		switch {
 		case (progID.Equals(RAYDIUM_V4_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CPMM_PROGRAM_ID) ||
-			progID.Equals(RAYDIUM_AMM_PROGRAM_ID) ||
+			// progID.Equals(RAYDIUM_AMM_ROUTER_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID)) && !processedProtocols[PROTOCOL_RAYDIUM]:
 			processedProtocols[PROTOCOL_RAYDIUM] = true
-			if raydSwaps := p.processRaydSwaps(progID, instructionIndex, &inner, true); len(raydSwaps) > 0 {
+			if raydSwaps := p.processRaydSwaps(progID, instructionIndex, idx, &inner, true); len(raydSwaps) > 0 {
 				swaps = append(swaps, raydSwaps...)
 			}
 
@@ -390,9 +527,10 @@ func (p *Parser) processRouterSwaps(instructionIndex int) []SwapData {
 
 		case (progID.Equals(METEORA_PROGRAM_ID) ||
 			progID.Equals(METEORA_POOLS_PROGRAM_ID) ||
-			progID.Equals(METEORA_DLMM_PROGRAM_ID)) && !processedProtocols[PROTOCOL_METEORA]:
+			progID.Equals(METEORA_DLMM_PROGRAM_ID) ||
+			progID.Equals(METEORA_DAMM_V2)) && !processedProtocols[PROTOCOL_METEORA]:
 			processedProtocols[PROTOCOL_METEORA] = true
-			if meteoraSwaps := p.processMeteoraSwaps(progID, instructionIndex); len(meteoraSwaps) > 0 {
+			if meteoraSwaps := p.processMeteoraSwaps(progID, instructionIndex, idx, true); len(meteoraSwaps) > 0 {
 				swaps = append(swaps, meteoraSwaps...)
 			}
 
@@ -407,6 +545,14 @@ func (p *Parser) processRouterSwaps(instructionIndex int) []SwapData {
 			processedProtocols[PROTOCOL_PUMPFUN] = true
 			if pumpfunSwaps := p.processPumpfunSwaps(instructionIndex); len(pumpfunSwaps) > 0 {
 				swaps = append(swaps, pumpfunSwaps...)
+			}
+		case progID.Equals(ZEROFI):
+			if zerofiSwaps := p.processZerofiSwaps(instructionIndex, true); len(zerofiSwaps) > 0 {
+				swaps = append(swaps, zerofiSwaps...)
+			}
+		case progID.Equals(HUMIDIDI_PROGRAM_ID):
+			if humidifiSwaps := p.processHumidifiSwaps(instructionIndex, idx, &inner); len(humidifiSwaps) > 0 {
+				swaps = append(swaps, humidifiSwaps...)
 			}
 		}
 	}
@@ -507,12 +653,12 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		//toAccountIndex = 2
 		protocol = string(ORCA)
 		if len(instruction.Data) >= discriminatorLen {
-			if _, ok := removeDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			if _, ok := removeDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeRemove
 				poolAccountIndex = 0
 				poolInAccountIndex = uint16(len(instruction.Accounts)) - 4
 				poolOutAccountIndex = uint16(len(instruction.Accounts)) - 3
-			} else if _, ok := addDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			} else if _, ok := addDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeAdd
 				poolAccountIndex = 0
 				poolInAccountIndex = uint16(len(instruction.Accounts)) - 4
@@ -527,17 +673,17 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		//toAccountIndex = 1
 		protocol = string(RAYDIUM)
 		if len(instruction.Data) >= discriminatorLen {
-			if _, ok := removeDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			if _, ok := removeDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeRemove
 				poolAccountIndex = 2
 				poolInAccountIndex = 6
 				poolOutAccountIndex = 7
-			} else if _, ok := addDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			} else if _, ok := addDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeAdd
 				poolAccountIndex = 2
 				poolInAccountIndex = 6
 				poolOutAccountIndex = 7
-				if string(instruction.Data[:discriminatorLen]) == calculateDiscriminator("global:initialize") {
+				if hex.EncodeToString(instruction.Data[:discriminatorLen]) == calculateDiscriminator("global:initialize") {
 					poolAccountIndex = 3
 					poolInAccountIndex = 10
 					poolOutAccountIndex = 11
@@ -552,17 +698,28 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		//toAccountIndex = 2
 		protocol = string(RAYDIUM)
 		if len(instruction.Data) >= discriminatorLen {
-			if _, ok := removeDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			if _, ok := removeDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeRemove
 				poolAccountIndex = 3
 				poolInAccountIndex = 5
 				poolOutAccountIndex = 6
-			} else if _, ok := addDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			} else if _, ok := addDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeAdd
 				poolAccountIndex = 2
 				poolInAccountIndex = 9
 				poolOutAccountIndex = 10
 			}
+		}
+	case progID.Equals(RAYDIUM_LAUNCHLAB_PROGRAM_ID):
+		poolAccountIndex = 2
+		poolInAccountIndex = 8
+		poolOutAccountIndex = 7
+		protocol = "Raydium Launchlab"
+		discriminatorLen = 1
+		discriminatorWhiteList = [][]byte{
+			{1},   // buy
+			{3},   // sell
+			{250}, // swap (0xfa)
 		}
 	case progID.Equals(METEORA_PROGRAM_ID):
 		poolAccountIndex = 0
@@ -570,16 +727,16 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		poolOutAccountIndex = 3
 		//fromAccountIndex = 0
 		//toAccountIndex = 10
-		protocol = string(METEORA)
+		protocol = "Meteora_DLMM_Program"
 		if len(instruction.Data) >= discriminatorLen {
 			liquidity := false
-			if _, ok := removeDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			if _, ok := removeDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeRemove
 				poolAccountIndex = 1
 				poolInAccountIndex = 5
 				poolOutAccountIndex = 6
 				liquidity = true
-			} else if _, ok := addDiscriminator[string(instruction.Data[:discriminatorLen])]; ok {
+			} else if _, ok := addDiscriminator[hex.EncodeToString(instruction.Data[:discriminatorLen])]; ok {
 				tx.Type = TxTypeAdd
 				poolAccountIndex = 1
 				poolInAccountIndex = 5
@@ -634,6 +791,11 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		poolInAccountIndex = 5
 		poolOutAccountIndex = 6
 		protocol = "Meteora Pools Program"
+	case progID.Equals(Meteora_Dynamic_Bonding_Curve_Program):
+		poolAccountIndex = 2
+		poolInAccountIndex = 5
+		poolOutAccountIndex = 6
+		protocol = "Meteora Dynamic Bonding Curve"
 	case pid == "swapNyd8XiQwJ6ianp9snpu4brUqFxadzvHebnAXjJZ":
 		poolAccountIndex = 6
 		poolInAccountIndex = 3
@@ -784,7 +946,7 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		poolAccountIndex = 1
 		poolInAccountIndex = 4
 		poolOutAccountIndex = 5
-		protocol = "Meteora DAMM V2"
+		protocol = "Meteora_DAMM_V2"
 	case progID.Equals(ZEROFI):
 		poolAccountIndex = 0
 		poolInAccountIndex = 2
@@ -807,6 +969,7 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 		discriminatorWhiteList = [][]byte{
 			{149, 59, 131, 119, 245, 228, 249, 17},
 			{61, 203, 246, 110, 148, 191, 54, 98},
+			{94, 146, 200, 36, 3, 236, 122, 214},
 		}
 	case progID.Equals(TESSERA_V_PROGRAM_ID):
 		poolAccountIndex = 1
@@ -887,10 +1050,12 @@ func (p *Parser) setTxPoolInfo(progID solana.PublicKey, tx *TxInfo, instruction 
 	if a, err := decimal.NewFromString(poolInBalance.UiTokenAmount.Amount); err == nil {
 		tx.PoolInAmount = a.BigInt()
 	}
+	tx.InputMintDecimals = poolInBalance.UiTokenAmount.Decimals
 
 	if a, err := decimal.NewFromString(poolOutBalance.UiTokenAmount.Amount); err == nil {
 		tx.PoolOutAmount = a.BigInt()
 	}
+	tx.OutputMintDecimals = poolOutBalance.UiTokenAmount.Decimals
 
 	tx.Protocol = protocol
 	return

@@ -33,11 +33,14 @@ Example Transactions:
 - Moonshot: 2XYu86VrUXiwNNj8WvngcXGytrCsSrpay69Rt3XBz9YZvCQcZJLjvDfh9UWETFtFW47vi4xG2CkiarRJwSe6VekE (Sell)
 - Multiple AMMs: 46Jp5EEUrmdCVcE3jeewqUmsMHhqiWWtj243UZNDFZ3mmma6h2DF4AkgPE9ToRYVLVrfKQCJphrvxbNk68Lub9vw //! not supported yet
 - OKX: 5xaT2SXQUyvyLGsnyyoKMwsDoHrx1enCKofkdRMdNaL5MW26gjQBM3AWebwjTJ49uqEqnFu5d9nXJek6gUSGCqbL
+-  61tz3fbr9zgdjveept3cqqChVXh3qYkSoMee3SoJ2jHbECz4vpc6bdhwrKT3XJExnqZRfgS6Sm24Xy51yGMn2yXk
+- 4oJDho4fCrSrwMoPQegWGZmDApkfvZa3iJaDM2ypYAwN4PkoTHCEYUJWcX6SFcrJRGAKZ53et3e3nVVhARVum5iD
+- bitget aggreggator: 5JtAbkDqdDqKRd5dfEpYFBAFiBP6zTDwtx6kEfUJxiyK197Vgb5yYnTw7DYxjzSdbnqTr6CknpgErLADEa2SrkQh
 */
 
 func main() {
 	rpcClient := rpc.New(rpc.MainNetBeta.RPC)
-	txSig := solana.MustSignatureFromBase58("coRFdSoD12sPtXdwuCqn1rbn1bKQEzGE6WaRY7dHGUDRNguzqDpMFhCaNwAdV9uCeVmy24ZddbhzahQ5bovAWqW")
+	txSig := solana.MustSignatureFromBase58("52ctk8ybpLmqfJvjPBj59d7tZsZxasREVCBEkdxbueu6ZuhD6WvrJjD4ouMEV5TTeAMSeK5yB43VUnQ3pynkHQ9k")
 
 	var maxTxVersion uint64 = 0
 	tx, err := rpcClient.GetTransaction(
@@ -75,4 +78,12 @@ func main() {
 
 	marshalledTxInfo, _ := json.MarshalIndent(txInfo, "", "  ")
 	fmt.Println(string(marshalledTxInfo))
+	// Found low price tx hash: 3L9qMFskmQkMRhHWZLbz5gaig2ac2GyftR2Y4kWWgvMNZAwJr2anxvQCdoRhNNvDfWsMKHkiUU6MFXA5Tg4PC1nd with price: 189.114720 on page: 8743
+	// 3L9qMFskmQkMRhHWZLbz5gaig2ac2GyftR2Y4kWWgvMNZAwJr2anxvQCdoRhNNvDfWsMKHkiUU6MFXA5Tg4PC1nd <nil>
+	// 5pbed7TDbFNHE8e19tGMhpcAAmU3h4fu2TZxiNqvrmd14LB4wPBiTMGT9KGA1nj9PnSSwS1knpt4MjYwTq5LmuPr
+
+	// 5UP2ttyvvqJZc37RgrZJRSVQk9xkW686mkSyqvwMePCgEFTtvUiiQyNsw8q1NJg1UrkMfGgtv9p3mp4DThniCnrm
+	// 3jpU5gKdcZfTMZoz7eognfTFchQQEtfnBsW6sTEsHMzWnnPtevzPuUtpbcuxVoMYTZjyo32JRf1V229fq7QLktzg
+	// 3fcRNXwinWmo1xjPbb1VFRwmo4T9krwex8j72GtoZGHhekJC8enw6WSvQYUGCmDR7EzgyWFqA2yym1mL6STtEku1
+
 }

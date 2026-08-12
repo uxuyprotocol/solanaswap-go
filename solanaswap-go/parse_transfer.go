@@ -2,6 +2,7 @@ package solanaswapgo
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"strconv"
 
 	ag_binary "github.com/gagliardetto/binary"
@@ -34,8 +35,8 @@ type RaydiumInitLiquidity struct {
 	InitCoinAmount uint64
 }
 
-func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int, instruction *solana.CompiledInstruction, isInner bool) []SwapData {
-	if progId.Equals(RAYDIUM_V4_PROGRAM_ID) && instruction.Data[0] == 1 && !isInner { // init liquidity
+func (p *Parser) processRaydSwaps(router solana.PublicKey, instructionIndex int, innerIdx int, instruction *solana.CompiledInstruction, isInner bool) []SwapData {
+	if router.Equals(RAYDIUM_V4_PROGRAM_ID) && instruction.Data[0] == 1 && !isInner { // init liquidity
 		decoder := ag_binary.NewBorshDecoder(instruction.Data[1:])
 		var data RaydiumInitLiquidity
 		if err := decoder.Decode(&data); err != nil {
@@ -46,8 +47,8 @@ func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int,
 		}
 		tx := &TxInfo{
 			Type:               TxTypeAdd,
-			Router:             progId,
-			Amm:                progId,
+			Router:             router,
+			Amm:                router,
 			Owner:              *p.txInfo.Message.Signers().Last(),
 			Protocol:           string(RAYDIUM),
 			Index:              uint(instructionIndex * 256),
@@ -58,7 +59,7 @@ func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int,
 			OutputMintDecimals: p.splTokenInfoMap[p.allAccountKeys[instruction.Accounts[11]].String()].Decimals,
 			OutputAmount:       data.InitPcAmount,
 		}
-		if p.setTxPoolInfo(progId, tx, p.txInfo.Message.Instructions[instructionIndex]) != nil {
+		if p.setTxPoolInfo(router, tx, p.txInfo.Message.Instructions[instructionIndex]) != nil {
 			return nil
 		}
 		return []SwapData{
@@ -69,11 +70,110 @@ func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int,
 		}
 	}
 
+	if router.Equals(RAYDIUM_AMM_ROUTER_PROGRAM_ID) && isInner {
+		innerInstructions := p.getInnerInstructions(instructionIndex)
+		var swaps []SwapData
+		for i, innerInstruction := range innerInstructions {
+			pID := p.allAccountKeys[innerInstruction.ProgramIDIndex]
+			if pID.Equals(RAYDIUM_CPMM_PROGRAM_ID) || pID.Equals(RAYDIUM_V4_PROGRAM_ID) || pID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID) {
+				tx := &TxInfo{}
+				tx.Router = router
+				tx.Amm = pID
+				tx.Owner = *p.txInfo.Message.Signers().Last()
+				tx.Index = uint(instructionIndex*256) + uint(i)
+
+				innerSwaps := []SwapData{}
+				for _, inner := range innerInstructions[i:] {
+					switch {
+					case p.isTransfer(inner):
+						transfer := p.processTransfer(inner)
+						if transfer != nil {
+							innerSwaps = append(innerSwaps, SwapData{Type: RAYDIUM, Data: transfer})
+						}
+					case p.isTransferCheck(inner):
+						transfer := p.processTransferCheck(inner)
+						if transfer != nil {
+							innerSwaps = append(innerSwaps, SwapData{Type: RAYDIUM, Data: transfer})
+						}
+
+					}
+					if len(innerSwaps) >= 2 {
+						break
+					}
+				}
+				for i, swap := range innerSwaps {
+					switch swap.Data.(type) {
+					case *TransferData:
+						transfer := swap.Data.(*TransferData)
+						if i == 0 {
+							tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
+							tx.InputMintDecimals = transfer.Decimals
+							tx.InputAmount = transfer.Info.Amount
+							continue
+						}
+
+						if tx.InputMint.Equals(solana.MustPublicKeyFromBase58(transfer.Mint)) {
+							tx.InputAmount = transfer.Info.Amount
+							continue
+						}
+
+						tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
+						tx.OutputMintDecimals = transfer.Decimals
+						tx.OutputAmount = transfer.Info.Amount
+					case *TransferCheck:
+						transfer := swap.Data.(*TransferCheck)
+						amount, _ := strconv.ParseFloat(transfer.Info.TokenAmount.Amount, 64)
+						if i == 0 {
+							tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
+							tx.InputMintDecimals = transfer.Info.TokenAmount.Decimals
+							tx.InputAmount = uint64(amount)
+							continue
+						}
+
+						if tx.InputMint.Equals(solana.MustPublicKeyFromBase58(transfer.Info.Mint)) {
+							tx.InputAmount = uint64(amount)
+							continue
+						}
+
+						tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
+						tx.OutputMintDecimals = transfer.Info.TokenAmount.Decimals
+						tx.OutputAmount = uint64(amount)
+					}
+				}
+
+				if err := p.setTxPoolInfo(pID, tx, innerInstruction); err != nil {
+					p.Log.Error(err)
+					return swaps
+				}
+
+				swaps = append(swaps, SwapData{
+					Data: nil,
+					Tx:   tx,
+					Type: RAYDIUM,
+				})
+			}
+		}
+		return swaps
+	}
+
 	var swaps []SwapData
 	for _, innerInstructionSet := range p.txMeta.InnerInstructions {
 		if innerInstructionSet.Index == uint16(instructionIndex) {
 			var innerSwaps []SwapData
-			for _, innerInstruction := range innerInstructionSet.Instructions {
+			for i, innerInstruction := range innerInstructionSet.Instructions {
+				// When invoked as an inner instruction by a router, only scan
+				// transfers that appear *after* the current AMM instruction so
+				// we don't mix transfers from earlier legs (e.g. PumpFun).
+				if isInner && i < innerIdx {
+					continue
+				}
+				// Stop if we encounter another known AMM (avoid mixing multi-leg transfers)
+				if isInner && i > innerIdx {
+					progID := p.allAccountKeys[p.convertRPCToSolanaInstruction(innerInstruction).ProgramIDIndex]
+					if p.isKnownAMM(progID) {
+						break
+					}
+				}
 				switch {
 				case p.isTransfer(p.convertRPCToSolanaInstruction(innerInstruction)):
 					transfer := p.processTransfer(p.convertRPCToSolanaInstruction(innerInstruction))
@@ -87,7 +187,11 @@ func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int,
 					}
 				}
 			}
-			tx, err := p.parseTransferTxInfo(progId, instructionIndex, RAYDIUM, innerSwaps)
+			var inst *solana.CompiledInstruction
+			if isInner {
+				inst = instruction
+			}
+			tx, err := p.parseTransferTxInfo(router, instructionIndex, RAYDIUM, innerSwaps, inst)
 			if err == nil {
 				swaps = append(swaps, SwapData{Type: RAYDIUM, Tx: tx})
 			}
@@ -95,7 +199,7 @@ func (p *Parser) processRaydSwaps(progId solana.PublicKey, instructionIndex int,
 	}
 	return swaps
 }
-func (p *Parser) parseTransferTxInfo(progId solana.PublicKey, instructionIndex int, protocal SwapType, swaps []SwapData) (tx *TxInfo, err error) {
+func (p *Parser) parseTransferTxInfo(progId solana.PublicKey, instructionIndex int, protocal SwapType, swaps []SwapData, instruction *solana.CompiledInstruction) (tx *TxInfo, err error) {
 	tx = &TxInfo{
 		Router:   progId,
 		Amm:      progId,
@@ -111,11 +215,21 @@ func (p *Parser) parseTransferTxInfo(progId solana.PublicKey, instructionIndex i
 				tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
 				tx.InputMintDecimals = transfer.Decimals
 				tx.InputAmount = transfer.Info.Amount
-			} else {
-				tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
-				tx.OutputMintDecimals = transfer.Decimals
-				tx.OutputAmount = transfer.Info.Amount
+				continue
 			}
+
+			if tx.InputMint.Equals(solana.MustPublicKeyFromBase58(transfer.Mint)) {
+				tx.InputAmount = transfer.Info.Amount
+				continue
+			}
+
+			if !tx.OutputMint.IsZero() {
+				continue
+			}
+			tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
+			tx.OutputMintDecimals = transfer.Decimals
+			tx.OutputAmount = transfer.Info.Amount
+
 		case *TransferCheck:
 			transfer := swap.Data.(*TransferCheck)
 			amount, _ := strconv.ParseFloat(transfer.Info.TokenAmount.Amount, 64)
@@ -123,14 +237,27 @@ func (p *Parser) parseTransferTxInfo(progId solana.PublicKey, instructionIndex i
 				tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
 				tx.InputMintDecimals = transfer.Info.TokenAmount.Decimals
 				tx.InputAmount = uint64(amount)
-			} else {
-				tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
-				tx.OutputMintDecimals = transfer.Info.TokenAmount.Decimals
-				tx.OutputAmount = uint64(amount)
+				continue
 			}
+
+			if tx.InputMint.Equals(solana.MustPublicKeyFromBase58(transfer.Info.Mint)) {
+				tx.InputAmount = uint64(amount)
+				continue
+			}
+
+			if !tx.OutputMint.IsZero() {
+				continue
+			}
+			tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
+			tx.OutputMintDecimals = transfer.Info.TokenAmount.Decimals
+			tx.OutputAmount = uint64(amount)
+
 		}
 	}
-	err = p.setTxPoolInfo(progId, tx, p.txInfo.Message.Instructions[instructionIndex])
+	if instruction == nil {
+		instruction = &p.txInfo.Message.Instructions[instructionIndex]
+	}
+	err = p.setTxPoolInfo(progId, tx, *instruction)
 	return
 }
 
@@ -143,17 +270,93 @@ func (p *Parser) processOrcaSwaps(instructionIndex int) []SwapData {
 				if p.isTransfer(p.convertRPCToSolanaInstruction(innerInstruction)) {
 					transfer := p.processTransfer(p.convertRPCToSolanaInstruction(innerInstruction))
 					if transfer != nil {
-						swaps = append(swaps, SwapData{Type: ORCA, Data: transfer})
+						innerSwaps = append(innerSwaps, SwapData{Type: ORCA, Data: transfer})
 					}
 				}
 			}
-			tx, err := p.parseTransferTxInfo(ORCA_PROGRAM_ID, instructionIndex, ORCA, innerSwaps)
+			tx, err := p.parseTransferTxInfo(ORCA_PROGRAM_ID, instructionIndex, ORCA, innerSwaps, nil)
 			if err == nil {
 				swaps = append(swaps, SwapData{Type: ORCA, Tx: tx})
 			}
 		}
 	}
 	return swaps
+}
+
+func (p *Parser) processHumidifiSwaps(instructionIndex int, innerIdx int, instruction *solana.CompiledInstruction) []SwapData {
+	var swaps []SwapData
+	for _, innerInstructionSet := range p.txMeta.InnerInstructions {
+		if innerInstructionSet.Index == uint16(instructionIndex) {
+			var innerSwaps []SwapData
+			for i, innerInstruction := range innerInstructionSet.Instructions {
+				if i < innerIdx {
+					continue
+				}
+				// Stop if we encounter another known AMM (avoid mixing multi-leg transfers)
+				if i > innerIdx {
+					progID := p.allAccountKeys[p.convertRPCToSolanaInstruction(innerInstruction).ProgramIDIndex]
+					if progID.Equals(PUMPFUN_AMM_PROGRAM_ID) ||
+						progID.Equals(RAYDIUM_V4_PROGRAM_ID) ||
+						progID.Equals(RAYDIUM_CPMM_PROGRAM_ID) ||
+						progID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID) ||
+						progID.Equals(ORCA_PROGRAM_ID) ||
+						progID.Equals(METEORA_PROGRAM_ID) ||
+						progID.Equals(METEORA_POOLS_PROGRAM_ID) ||
+						progID.Equals(METEORA_DLMM_PROGRAM_ID) ||
+						progID.Equals(METEORA_DAMM_V2) ||
+						progID.Equals(ZEROFI) {
+						break
+					}
+				}
+				switch {
+				case p.isTransfer(p.convertRPCToSolanaInstruction(innerInstruction)):
+					transfer := p.processTransfer(p.convertRPCToSolanaInstruction(innerInstruction))
+					if transfer != nil {
+						innerSwaps = append(innerSwaps, SwapData{Type: HUMIDIDI, Data: transfer})
+					}
+				case p.isTransferCheck(p.convertRPCToSolanaInstruction(innerInstruction)):
+					transfer := p.processTransferCheck(p.convertRPCToSolanaInstruction(innerInstruction))
+					if transfer != nil {
+						innerSwaps = append(innerSwaps, SwapData{Type: HUMIDIDI, Data: transfer})
+					}
+				}
+			}
+			tx, err := p.parseTransferTxInfo(HUMIDIDI_PROGRAM_ID, instructionIndex, HUMIDIDI, innerSwaps, instruction)
+			if err == nil {
+				// HumidiFi emits output transfer (pool -> user) first, then input transfer
+				// (user -> pool). parseTransferTxInfo assumes first transfer is input,
+				// so we need to swap input/output for HumidiFi.
+				if len(innerSwaps) >= 2 {
+					tx.InputMint, tx.OutputMint = tx.OutputMint, tx.InputMint
+					tx.InputAmount, tx.OutputAmount = tx.OutputAmount, tx.InputAmount
+					tx.InputMintDecimals, tx.OutputMintDecimals = tx.OutputMintDecimals, tx.InputMintDecimals
+				}
+				swaps = append(swaps, SwapData{Type: HUMIDIDI, Tx: tx})
+			}
+		}
+	}
+	return swaps
+}
+
+// isKnownAMM checks if a program ID is a known AMM / DEX program.
+// Used to stop scanning transfers when encountering another AMM in a router tx.
+func (p *Parser) isKnownAMM(progID solana.PublicKey) bool {
+	return progID.Equals(RAYDIUM_V4_PROGRAM_ID) ||
+		progID.Equals(RAYDIUM_CPMM_PROGRAM_ID) ||
+		progID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID) ||
+		progID.Equals(RAYDIUM_LAUNCHLAB_PROGRAM_ID) ||
+		progID.Equals(ORCA_PROGRAM_ID) ||
+		progID.Equals(METEORA_PROGRAM_ID) ||
+		progID.Equals(METEORA_POOLS_PROGRAM_ID) ||
+		progID.Equals(METEORA_DLMM_PROGRAM_ID) ||
+		progID.Equals(METEORA_DAMM_V2) ||
+		progID.Equals(Meteora_Dynamic_Bonding_Curve_Program) ||
+		progID.Equals(PUMPFUN_AMM_PROGRAM_ID) ||
+		progID.Equals(PUMP_FUN_PROGRAM_ID) ||
+		progID.Equals(ZEROFI) ||
+		progID.Equals(HUMIDIDI_PROGRAM_ID) ||
+		progID.Equals(PANCAKE_SWAP_PROGRAM_ID) ||
+		progID.Equals(PHOENIX_PROGRAM_ID)
 }
 
 func (p *Parser) processTransfer(instr solana.CompiledInstruction) *TransferData {
@@ -236,4 +439,81 @@ func (p *Parser) extractSPLTokenInfo() error {
 	p.splTokenInfoMap = splTokenAddresses
 
 	return nil
+}
+
+func (p *Parser) processGeneralRouter(instructionIndex int) []SwapData {
+
+	router := p.allAccountKeys[p.txInfo.Message.Instructions[instructionIndex].ProgramIDIndex]
+	innerInstructions := p.getInnerInstructions(instructionIndex)
+	var swaps []SwapData
+	for i, innerInstruction := range innerInstructions {
+		pID := p.allAccountKeys[innerInstruction.ProgramIDIndex]
+		if len(innerInstruction.Data) > 8 && swapDiscriminator[hex.EncodeToString(innerInstruction.Data[:8])] == true {
+			tx := &TxInfo{}
+			tx.Router = router
+			tx.Amm = pID
+			tx.Owner = *p.txInfo.Message.Signers().Last()
+			tx.Index = uint(instructionIndex*256) + uint(i)
+
+			innerSwaps := []SwapData{}
+			for _, inner := range innerInstructions[i:] {
+				switch {
+				case p.isTransfer(inner):
+					transfer := p.processTransfer(inner)
+					if transfer != nil {
+						innerSwaps = append(innerSwaps, SwapData{Type: RAYDIUM, Data: transfer})
+					}
+				case p.isTransferCheck(inner):
+					transfer := p.processTransferCheck(inner)
+					if transfer != nil {
+						innerSwaps = append(innerSwaps, SwapData{Type: RAYDIUM, Data: transfer})
+					}
+
+				}
+				if len(innerSwaps) >= 2 {
+					break
+				}
+			}
+			for i, swap := range innerSwaps {
+				switch swap.Data.(type) {
+				case *TransferData:
+					transfer := swap.Data.(*TransferData)
+					if i == 0 {
+						tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
+						tx.InputMintDecimals = transfer.Decimals
+						tx.InputAmount = transfer.Info.Amount
+					} else {
+						tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Mint)
+						tx.OutputMintDecimals = transfer.Decimals
+						tx.OutputAmount = transfer.Info.Amount
+					}
+				case *TransferCheck:
+					transfer := swap.Data.(*TransferCheck)
+					amount, _ := strconv.ParseFloat(transfer.Info.TokenAmount.Amount, 64)
+					if i == 0 {
+						tx.InputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
+						tx.InputMintDecimals = transfer.Info.TokenAmount.Decimals
+						tx.InputAmount = uint64(amount)
+					} else {
+						tx.OutputMint = solana.MustPublicKeyFromBase58(transfer.Info.Mint)
+						tx.OutputMintDecimals = transfer.Info.TokenAmount.Decimals
+						tx.OutputAmount = uint64(amount)
+					}
+				}
+			}
+
+			if err := p.setTxPoolInfo(pID, tx, innerInstruction); err != nil {
+				p.Log.Error(err)
+				return swaps
+			}
+
+			swaps = append(swaps, SwapData{
+				Data: nil,
+				Tx:   tx,
+				Type: RAYDIUM,
+			})
+		}
+	}
+	return swaps
+
 }

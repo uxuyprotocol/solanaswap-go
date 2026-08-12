@@ -17,7 +17,7 @@ var (
 )
 
 func (p *Parser) processOKXSwaps(instructionIndex int) []SwapData {
-	p.Log.Infof("starting okx swap parsing for instruction index: %d", instructionIndex)
+	// p.Log.Infof("starting okx swap parsing for instruction index: %d", instructionIndex)
 
 	parentInstruction := p.txInfo.Message.Instructions[instructionIndex]
 	programID := p.allAccountKeys[parentInstruction.ProgramIDIndex]
@@ -39,36 +39,36 @@ func (p *Parser) processOKXSwaps(instructionIndex int) []SwapData {
 	}
 
 	discriminator := decodedBytes[:8]
-	p.Log.Infof("decoded okx swap instruction %d with discriminator: %x", instructionIndex, discriminator)
+	// p.Log.Infof("decoded okx swap instruction %d with discriminator: %x", instructionIndex, discriminator)
 
 	switch {
 	case bytes.Equal(discriminator, OKX_SWAP_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_swap for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_swap for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 
 	case bytes.Equal(discriminator, OKX_SWAP2_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_swap2 for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_swap2 for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 
 	case bytes.Equal(discriminator, OKX_COMMISSION_SPL_SWAP2_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_commission_spl_swap2 for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_commission_spl_swap2 for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 
 	case bytes.Equal(discriminator, OKX_SWAP3_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_swap3 for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_swap3 for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 
 	case bytes.Equal(discriminator, OKX_SWAP_V3_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_swap_v3 for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_swap_v3 for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 	case bytes.Equal(discriminator, OKX_SWAP_TOB_V3_DISCRIMINATOR[:]):
-		p.Log.Infof("processing okx swap type: okx_swap_tob_v3 for instruction %d", instructionIndex)
+		//	p.Log.Infof("processing okx swap type: okx_swap_tob_v3 for instruction %d", instructionIndex)
 		return p.processOKXRouterSwaps(instructionIndex)
 	default:
-		p.Log.Warnf("unknown okx swap discriminator %x for instruction %d", discriminator, instructionIndex)
+		//	p.Log.Warnf("unknown okx swap discriminator %x for instruction %d", discriminator, instructionIndex)
 		swaps := p.processOKXRouterSwaps(instructionIndex)
 		if len(swaps) > 0 {
-			p.Log.Infof("successfully processed %d swaps with unknown discriminator", len(swaps))
+			//	p.Log.Infof("successfully processed %d swaps with unknown discriminator", len(swaps))
 			return swaps
 		}
 		p.Log.Warnf("no swaps found with unknown discriminator %x", discriminator)
@@ -82,31 +82,31 @@ func (p *Parser) processOKXRouterSwaps(instructionIndex int) []SwapData {
 	processedProtocols := make(map[SwapType]bool)
 
 	innerInstructions := p.getInnerInstructions(instructionIndex)
-	p.Log.Infof("processing okx router swaps for instruction %d: %d inner instructions", instructionIndex, len(innerInstructions))
+	// p.Log.Infof("processing okx router swaps for instruction %d: %d inner instructions", instructionIndex, len(innerInstructions))
 	if len(innerInstructions) == 0 {
 		p.Log.Warnf("no inner instructions for instruction %d", instructionIndex)
 		return swaps
 	}
 
-	for _, inner := range innerInstructions {
+	for idx, inner := range innerInstructions {
 		progID := p.allAccountKeys[inner.ProgramIDIndex]
 
 		switch {
 		case progID.Equals(RAYDIUM_V4_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CPMM_PROGRAM_ID) ||
-			progID.Equals(RAYDIUM_AMM_PROGRAM_ID) ||
+			// progID.Equals(RAYDIUM_AMM_ROUTER_PROGRAM_ID) ||
 			progID.Equals(RAYDIUM_CONCENTRATED_LIQUIDITY_PROGRAM_ID):
 			if processedProtocols[RAYDIUM] {
 				continue
 			}
-			if raydSwaps := p.processRaydSwaps(progID, instructionIndex, &inner, true); len(raydSwaps) > 0 {
-				for _, swap := range raydSwaps {
-					key := getSwapKey(swap)
-					if !seen[key] {
-						swaps = append(swaps, swap)
-						seen[key] = true
-					}
-				}
+			if raydSwaps := p.processRaydSwaps(progID, instructionIndex, idx, &inner, true); len(raydSwaps) > 0 {
+				// for _, swap := range raydSwaps {
+				// 	key := getSwapKey(swap)
+				// 	if !seen[key] {
+				swaps = append(swaps, raydSwaps...)
+				// 		seen[key] = true
+				// 	}
+				// }
 				processedProtocols[RAYDIUM] = true
 			}
 
@@ -127,19 +127,20 @@ func (p *Parser) processOKXRouterSwaps(instructionIndex int) []SwapData {
 
 		case progID.Equals(METEORA_PROGRAM_ID) ||
 			progID.Equals(METEORA_POOLS_PROGRAM_ID) ||
-			progID.Equals(METEORA_DLMM_PROGRAM_ID):
-			if processedProtocols[METEORA] {
-				continue
-			}
-			if meteoraSwaps := p.processMeteoraSwaps(progID, instructionIndex); len(meteoraSwaps) > 0 {
-				for _, swap := range meteoraSwaps {
-					key := getSwapKey(swap)
-					if !seen[key] {
-						swaps = append(swaps, swap)
-						seen[key] = true
-					}
-				}
-				processedProtocols[METEORA] = true
+			progID.Equals(METEORA_DLMM_PROGRAM_ID) ||
+			progID.Equals(METEORA_DAMM_V2):
+			// if processedProtocols[METEORA] {
+			// 	continue
+			// }
+			if meteoraSwaps := p.processMeteoraSwaps(progID, instructionIndex, idx, true); len(meteoraSwaps) > 0 {
+				// for _, swap := range meteoraSwaps {
+				// 	key := getSwapKey(swap)
+				// 	if !seen[key] {
+				swaps = append(swaps, meteoraSwaps...)
+				// 		seen[key] = true
+				// 	}
+				// }
+				// processedProtocols[METEORA] = true
 			}
 
 		case progID.Equals(PUMP_FUN_PROGRAM_ID):
@@ -177,7 +178,7 @@ func (p *Parser) processOKXRouterSwaps(instructionIndex int) []SwapData {
 
 	}
 
-	p.Log.Infof("processed okx router swaps: %d unique swaps", len(swaps))
+	// p.Log.Infof("processed okx router swaps: %d unique swaps", len(swaps))
 	return swaps
 }
 
